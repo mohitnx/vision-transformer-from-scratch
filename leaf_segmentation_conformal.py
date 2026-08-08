@@ -1,18 +1,15 @@
 # leaf lesion segmentation plus conformal prediction for the mask itself, not
 # just a class label
 #
-# This file trains a small lesion-segmentation model and then calibrates a
-# conformal interval on the predicted mask. The prediction is a diseased
-# pixel region rather than a disease label, so the final output is a size
-# bound with coverage attached.
+# This file trains a small leaf lesion segmentation model and then applies a
+# conformal-style interval to the predicted mask. The output is a pixel region
+# instead of a label, and the interval gives an upper and lower bound on the
+# lesion area.
 #
-# The code keeps the implementation fairly small and direct: a handcrafted
-# U-Net plus plain convolution-based dilation and erosion for the mask logic.
-# The aim is to show the pipeline in one place rather than rely on a bigger
-# library stack.
+# The implementation is direct: a hand-built U-Net and convolution based
+# dilation/erosion instead of a high-level segmentation library.
 
 import os
-import json
 import random
 import time
 
@@ -219,17 +216,16 @@ def train_model(splits, epochs=16):
 
 
 # ---------------------------------------------------------------------------
-# Conformal prediction for a mask
+# The conformal mask step
 #
-# A standard conformal setup gives a prediction set that contains the true
-# label with a chosen coverage level. Here the target is the lesion region,
-# not a class level. The nonconformity score is the radius needed to grow
-# a predicted mask enough to catch the true lesion, measured on the
-# calibration set.
+# In a normal conformal setup, the prediction set contains the true label at
+# some coverage level. Here the target is the lesion region. The calibration
+# score is the radius needed to grow the predicted mask so that it covers the
+# true lesion for a calibration example.
 #
-# The same process can be run in reverse with erosion: shrink the predicted
-# mask until it stays inside the true lesion. The two masks give an outer
-# and inner severity bound. That is the main object of interest here.
+# The same logic is applied the other way around with erosion. The dilated
+# mask gives an outer bound and the eroded mask gives an inner bound. The
+# space between them is a severity interval for lesion area.
 # ---------------------------------------------------------------------------
 
 def disk_kernel(radius):
@@ -281,85 +277,22 @@ def smallest_erosion_inside(pred_mask, true_mask, max_radius=48):
     return max_radius
 
 
-def get_preds(model, items):
-    dl = DataLoader(LeafSegDataset(items, augment=False), batch_size=16, shuffle=False)
-    model.eval()
-    preds, trues = [], []
-    with torch.no_grad():
-        for x, y in dl:
-            out = torch.sigmoid(model(x))
-            pred = (out > 0.5).float()
-            for i in range(x.size(0)):
-                preds.append(pred[i, 0])
-                trues.append(y[i, 0])
-    return preds, trues
-
-
-def run_conformal(model, splits):
-    calib_preds, calib_trues = get_preds(model, splits["calib"])
-    test_preds, test_trues = get_preds(model, splits["test"])
-
-    print("computing dilation and erosion scores on the calibration set, this loop is slow on cpu")
-    dilation_scores = np.array([smallest_dilation_containing(p, t)
-                                 for p, t in zip(calib_preds, calib_trues)])
-    erosion_scores = np.array([smallest_erosion_inside(p, t)
-                                for p, t in zip(calib_preds, calib_trues)])
-
-    n = len(dilation_scores)
-    q_level = np.ceil((n + 1) * (1 - ALPHA)) / n
-    qhat_outer = int(np.quantile(dilation_scores, q_level, method="higher"))
-    qhat_inner = int(np.quantile(erosion_scores, q_level, method="higher"))
-    print(f"calibrated outer dilation radius: {qhat_outer} pixels")
-    print(f"calibrated inner erosion radius: {qhat_inner} pixels")
-
-    covered_outer, covered_inner = [], []
-    outer_areas, inner_areas, true_areas = [], [], []
-    total_pixels = IMG_SIZE * IMG_SIZE
-
-    for p, t in zip(test_preds, test_trues):
-        outer = dilate(p, qhat_outer)
-        inner = erode(p, qhat_inner)
-
-        missed = ((t == 1) & (outer == 0)).sum().item()
-        covered_outer.append(missed == 0)
-
-        outside = ((inner == 1) & (t == 0)).sum().item()
-        covered_inner.append(outside == 0)
-
-        outer_areas.append(outer.sum().item() / total_pixels)
-        inner_areas.append(inner.sum().item() / total_pixels)
-        true_areas.append(t.sum().item() / total_pixels)
-
-    outer_cov = np.mean(covered_outer)
-    inner_cov = np.mean(covered_inner)
-    both_cov = np.mean([a and b for a, b in zip(covered_outer, covered_inner)])
-    width = np.mean(np.array(outer_areas) - np.array(inner_areas))
-
-    print(f"outer coverage (true region fits inside outer bound): {outer_cov:.3f}")
-    print(f"inner coverage (inner bound fits inside true region): {inner_cov:.3f}")
-    print(f"both bounds valid together (this is the actual severity interval): {both_cov:.3f}")
-    print(f"average severity interval width, fraction of leaf area: {width:.4f}")
-    print(f"average true lesion area, fraction of leaf area: {np.mean(true_areas):.4f}")
-
-    return {
-        "qhat_outer": qhat_outer, "qhat_inner": qhat_inner,
-        "outer_cov": outer_cov, "inner_cov": inner_cov, "both_cov": both_cov,
-        "width": width, "true_area": np.mean(true_areas),
-    }
-
+# note, the single model version of the calibration used to live here as a
+# function called run_conformal, but its now folded into evaluate_with_breakdown
+# below, which does the same thing plus the per class breakdown, so theres
+# only one version of this logic in the file instead of two
 
 
 # ---------------------------------------------------------------------------
 # Part two, the comparison
 #
-# This section swaps the encoder out for a small transformer-style vision
-# model and keeps the same splits, loss, training budget, and conformal
-# calibration logic. The comparison is meant to be fair.
+# This section swaps the encoder for a small transformer-style model and
+# repeats the same split, loss, training budget, and conformal calibration
+# logic. The comparison is meant to stay fair.
 #
-# The question is whether attention's global mixing helps on scattered lesions
-# enough to make up for the lack of the local bias that CNNs bring in. The
-# dataset is small, so the comparison is a practical one rather than a
-# paper-only story.
+# The question is whether global attention can help on scattered lesions enough
+# to compete with the CNN's local bias. This dataset is small, so the test
+# is a realistic one rather than a paper-only setup.
 # ---------------------------------------------------------------------------
 
 def patchify(img, patch):
@@ -495,10 +428,9 @@ def train_vit(splits, epochs=16):
 
 
 def evaluate_with_breakdown(model, splits, name, max_radius=80):
-    # runs the same conformal calibration on whichever model you give it,
-    # and breaks the result down by lesion type. scab is mostly one blob,
-    # rust and both tend to be scattered spots, which is exactly the case
-    # the attention hypothesis is supposed to help with
+    # Runs the same calibration for whichever model is passed in, then prints
+    # the breakdown by class. This is where the small lesion classes get
+    # separated out instead of just being treated as one pooled result.
     def get_preds(items):
         dl = DataLoader(LeafSegDataset(items, augment=False), batch_size=16, shuffle=False)
         preds, trues = [], []
@@ -521,11 +453,8 @@ def evaluate_with_breakdown(model, splits, name, max_radius=80):
     erosion_scores = np.array([smallest_erosion_inside(p, t, max_radius)
                                 for p, t in zip(calib_preds, calib_trues)])
 
-    # worth flagging rather than hiding, a completely empty predicted mask
-    # can never contain a real lesion no matter how much you dilate it, so
-    # a model that sometimes predicts nothing has a genuinely unfixable
-    # nonconformity score for those cases, not just a large one. checked
-    # this by counting empty predictions directly rather than assuming
+    # A fully empty predicted mask can never contain a true lesion, no matter
+    # how far it is dilated. This is a structural limitation of the method.
     n_empty_but_true_nonempty = sum(
         1 for p, t in zip(calib_preds, calib_trues) if p.sum().item() == 0 and t.sum().item() > 0
     )
